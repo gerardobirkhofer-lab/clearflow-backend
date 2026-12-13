@@ -12,7 +12,8 @@ from urllib.parse import urlparse
 os.environ["DATABASE_URL"] = (
     "postgresql+asyncpg://clearflow:fasea-local-only@127.0.0.1:54329/clearflow_fase_a"
 )
-os.environ["JWT_SECRET_KEY"] = "fase-a-test-jwt"
+os.environ["JWT_SECRET_KEY"] = "fase-a-test-jwt-secret-key-32b-min"
+os.environ["CLEARFLOW_DATA_KEY"] = "fase-a-test-data-key-32bytes-min"
 os.environ["ENVIRONMENT"] = "test"
 os.environ["GOCARDLESS_WEBHOOK_SECRET"] = "gocardless-fase-a-test"
 os.environ["REDSYS_SECRET_KEY"] = base64.b64encode(b"1234567890123456").decode()

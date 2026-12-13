@@ -20,6 +20,8 @@ class LocalAuthUser(Base):
     role = Column(String(50), default="self_owner")
     is_active = Column(Integer, default=1)
     tenant_id = Column(UUID, nullable=True, index=True)
+    # Incremented on logout / forced revocation; must match JWT claim "ver".
+    token_version = Column(Integer, nullable=False, default=0, server_default="0")
     # MFA
     totp_secret = Column(String(64), nullable=True)
     totp_enabled = Column(Integer, default=0)  # 1 = Authenticator required at login

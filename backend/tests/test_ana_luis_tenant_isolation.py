@@ -1,4 +1,8 @@
-"""Ana and Luis do not share money, and the dashboard requires a real token."""
+"""Ana and Luis do not share money, and the dashboard requires a real token.
+
+Uses a dedicated local Postgres on 127.0.0.1:54331 (see container
+clearflow-ana-luis-test). Never points at production.
+"""
 from __future__ import annotations
 
 import os
@@ -7,28 +11,40 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import urlparse
 
+# Configure BEFORE importing the app.
+_ASYNC_URL = (
+    "postgresql+asyncpg://clearflow:analuis-local-only@127.0.0.1:54331/clearflow_tenant_test"
+)
+os.environ["DATABASE_URL"] = _ASYNC_URL
+os.environ["JWT_SECRET_KEY"] = "test-tenant-isolation-secret-32b"
+os.environ["CLEARFLOW_DATA_KEY"] = "test-tenant-isolation-data-key32"
+os.environ["ENVIRONMENT"] = "test"
+os.environ["CLEARFLOW_STRICT_SECRETS"] = "0"
+os.environ.pop("JWT_SECRET_PREVIOUS", None)
+
 import jwt
 import psycopg2
 import pytest
 from fastapi.testclient import TestClient
 
-TEST_DATABASE_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://clearflow:clearflow_dev_password_2024@127.0.0.1:5432/clearflow_tenant_test",
-)
-os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-os.environ["JWT_SECRET_KEY"] = "test-tenant-isolation-secret"
+from app.core.config import get_settings
+from app.main import app
 
-from app.main import app  # noqa: E402
-from app.core.config import get_settings  # noqa: E402
+_SYNC_DSN = (
+    "host=127.0.0.1 port=54331 dbname=clearflow_tenant_test "
+    "user=clearflow password=analuis-local-only"
+)
 
 
 def _sync_dsn() -> str:
-    parsed = urlparse(get_settings().DATABASE_URL.replace("+asyncpg", ""))
-    return (
-        f"host={parsed.hostname} port={parsed.port or 5432} "
-        f"dbname={parsed.path.lstrip('/')} user={parsed.username} password={parsed.password}"
-    )
+    return _SYNC_DSN
+
+
+def _count(table: str) -> int:
+    with psycopg2.connect(_sync_dsn()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT count(*) FROM {table}")
+            return int(cur.fetchone()[0])
 
 
 def _insert_luis_money(tenant_id: str) -> None:
@@ -38,16 +54,19 @@ def _insert_luis_money(tenant_id: str) -> None:
             cur.execute(
                 """
                 INSERT INTO bank_transactions
-                    (tenant_id, amount, balance, matched, transaction_date, concept)
-                VALUES (%s, %s, %s, 0, %s, 'Nomina de Luis')
+                    (tenant_id, amount, balance, matched, match_status, tx_kind,
+                     transaction_date, concept)
+                VALUES (%s, %s, %s, 0, 'pending', 'bank_movement', %s, 'Nomina de Luis')
                 """,
                 (tenant_id, 4200, 4200, now),
             )
             cur.execute(
                 """
                 INSERT INTO provider_transactions
-                    (tenant_id, provider_name, amount, matched, transaction_date, concept)
-                VALUES (%s, 'stripe', %s, 0, %s, 'Ventas de Luis')
+                    (tenant_id, provider_name, amount, matched, match_status, tx_kind,
+                     contract_audit_status, transaction_date, concept)
+                VALUES (%s, 'stripe', %s, 0, 'pending', 'sale_detail',
+                        'pending_audit', %s, 'Ventas de Luis')
                 """,
                 (tenant_id, 1800, now),
             )
@@ -60,6 +79,7 @@ def _money(payload: dict, field: str) -> Decimal:
 
 @pytest.fixture(scope="module")
 def client():
+    get_settings.cache_clear()
     with TestClient(app) as test_client:
         yield test_client
 
@@ -67,7 +87,8 @@ def client():
 def test_health_marks_tenant_auth(client: TestClient):
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json()["deploy"] == "auth-tenant-v1"
+    # Deployed Phase A / auth-repair health tag (no economics).
+    assert response.json()["deploy"] == "tink-default-v1"
 
 
 def test_ana_does_not_see_luis_money(client: TestClient):
@@ -159,7 +180,8 @@ def test_ana_does_not_see_luis_money(client: TestClient):
     assert _money(swapped_body, "yesterday_collections") == 0
 
 
-def test_login_creates_tenant_for_account_without_one(client: TestClient):
+def test_login_without_tenant_is_forbidden_and_writes_nothing(client: TestClient):
+    """Legacy users without a company must not get a tenant created on login."""
     from app.api.v1.auth import _hash_password
 
     suffix = uuid.uuid4().hex[:8]
@@ -168,16 +190,25 @@ def test_login_creates_tenant_for_account_without_one(client: TestClient):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO cf_local_users (email, password_hash, name, role, is_active)
-                VALUES (%s, %s, 'Legacy', 'self_owner', 1)
+                INSERT INTO cf_local_users
+                    (email, password_hash, name, role, is_active, token_version)
+                VALUES (%s, %s, 'Legacy', 'self_owner', 1, 0)
                 """,
                 (email, _hash_password("legacy-pass")),
             )
         conn.commit()
 
-    first = client.post("/api/v1/auth/login", json={"email": email, "password": "legacy-pass"})
-    second = client.post("/api/v1/auth/login", json={"email": email, "password": "legacy-pass"})
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert first.json()["user"]["tenant_id"]
-    assert second.json()["user"]["tenant_id"] == first.json()["user"]["tenant_id"]
+    tenants_before = _count("tenants")
+    users_before = _count("cf_local_users")
+
+    first = client.post(
+        "/api/v1/auth/login", json={"email": email, "password": "legacy-pass"}
+    )
+    second = client.post(
+        "/api/v1/auth/login", json={"email": email, "password": "legacy-pass"}
+    )
+    assert first.status_code == 403
+    assert second.status_code == 403
+    assert "not linked" in first.json()["detail"].lower()
+    assert _count("tenants") == tenants_before
+    assert _count("cf_local_users") == users_before

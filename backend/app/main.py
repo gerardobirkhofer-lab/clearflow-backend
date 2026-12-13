@@ -55,26 +55,41 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     settings = get_settings()
     logger.info("app_starting", environment=settings.ENVIRONMENT)
 
-    # Production secret hygiene
-    jwt_key = os.getenv("JWT_SECRET_KEY", "")
-    weak = (
-        not jwt_key
-        or jwt_key in (
-            "clearflow-secret-key-change-in-production",
-            "change-me-in-production",
-            "dev-secret-key",
-        )
-        or settings.SECRET_KEY in ("change-me-in-production", "dev-secret-key")
-    )
-    if settings.ENVIRONMENT.lower() in ("production", "prod") and weak:
-        logger.error(
-            "insecure_jwt_secret",
-            msg="JWT_SECRET_KEY/SECRET_KEY is missing or default — rotate immediately",
-        )
-        if os.getenv("CLEARFLOW_STRICT_SECRETS", "0") == "1":
-            raise RuntimeError(
-                "Refusing to start: set a strong JWT_SECRET_KEY (CLEARFLOW_STRICT_SECRETS=1)"
+    # Secret hygiene: JWT signing and at-rest data key are independent.
+    from .core.auth import is_weak_jwt_secret
+
+    jwt_key = (os.getenv("JWT_SECRET_KEY") or "").strip()
+    data_key = (os.getenv("CLEARFLOW_DATA_KEY") or "").strip()
+    env_name = (settings.ENVIRONMENT or "").lower()
+    is_prod = env_name in ("production", "prod")
+    strict = os.getenv("CLEARFLOW_STRICT_SECRETS", "0") == "1"
+    jwt_weak = is_weak_jwt_secret(jwt_key)
+    data_missing = not data_key
+
+    if is_prod or strict:
+        if jwt_weak:
+            logger.error(
+                "insecure_jwt_secret",
+                msg="JWT_SECRET_KEY is missing or weak — refusing to start",
             )
+            raise RuntimeError(
+                "Refusing to start: set a strong JWT_SECRET_KEY "
+                "(required when ENVIRONMENT=production or CLEARFLOW_STRICT_SECRETS=1)"
+            )
+        if data_missing:
+            logger.error(
+                "missing_data_key",
+                msg="CLEARFLOW_DATA_KEY is missing — refusing to start",
+            )
+            raise RuntimeError(
+                "Refusing to start: set CLEARFLOW_DATA_KEY "
+                "(required when ENVIRONMENT=production or CLEARFLOW_STRICT_SECRETS=1)"
+            )
+    elif jwt_weak:
+        logger.warning(
+            "insecure_jwt_secret",
+            msg="JWT_SECRET_KEY is missing or weak — set before production deploy",
+        )
 
     # Initialize database (create tables if they don't exist)
     try:

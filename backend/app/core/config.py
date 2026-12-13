@@ -7,7 +7,14 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     ENVIRONMENT: str = "development"
     DATABASE_URL: str = "postgresql+asyncpg://user:password@db:5432/dbname"
+    # App/settings secret — NOT used for JWT signing (see JWT_SECRET_KEY).
     SECRET_KEY: str = "change-me-in-production"
+    # JWT signing is read from os.environ["JWT_SECRET_KEY"] in app.core.auth.
+    JWT_SECRET_KEY: str = ""
+    JWT_SECRET_PREVIOUS: str = ""
+    JWT_ACCESS_TOKEN_HOURS: int = 168
+    # At-rest encryption for BYO vault credentials (secret_box). Independent of JWT.
+    CLEARFLOW_DATA_KEY: str = ""
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REDIS_URL: str = "redis://redis:6379/0"

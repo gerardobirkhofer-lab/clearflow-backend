@@ -3,26 +3,24 @@ Authentication: email+password, then optional MFA (TOTP primary, SMS backup).
 """
 from __future__ import annotations
 
-import os
 import uuid
-from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 import bcrypt
-import jwt
 from sqlalchemy import select
 
-from app.core.auth import CurrentUser, get_current_user
+from app.core.auth import (
+    CurrentUser,
+    create_access_token,
+    create_mfa_token,
+    decode_mfa_token,
+    get_current_user,
+)
 from app.core.database import SharedSessionLocal
 from app.models.local_auth_user import LocalAuthUser
 from app.services import mfa as mfa_svc
 
 router = APIRouter()
-
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "clearflow-secret-key-change-in-production")
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_DAYS = 7
-MFA_TOKEN_EXPIRE_MINUTES = 10
 
 
 def _hash_password(password: str) -> str:
@@ -33,40 +31,17 @@ def _verify_password(password: str, hashed: str) -> bool:
     return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
 
 
-def _create_access_token(user_id: int, email: str, tenant_id: uuid.UUID) -> str:
-    now = datetime.now(timezone.utc)
-    payload = {
-        "sub": str(user_id),
-        "user_id": user_id,
-        "email": email,
-        "tenant_id": str(tenant_id),
-        "iat": now,
-        "exp": now + timedelta(days=ACCESS_TOKEN_EXPIRE_DAYS),
-    }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+def _token_version(user: LocalAuthUser) -> int:
+    return int(getattr(user, "token_version", 0) or 0)
 
 
-def _create_mfa_token(user_id: int, email: str) -> str:
-    now = datetime.now(timezone.utc)
-    payload = {
-        "sub": str(user_id),
-        "user_id": user_id,
-        "email": email,
-        "purpose": "mfa_pending",
-        "iat": now,
-        "exp": now + timedelta(minutes=MFA_TOKEN_EXPIRE_MINUTES),
-    }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
-
-
-def _decode_mfa_token(token: str) -> dict:
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except Exception as e:
-        raise HTTPException(status_code=401, detail="MFA session expired — login again") from e
-    if payload.get("purpose") != "mfa_pending":
-        raise HTTPException(status_code=401, detail="Invalid MFA token")
-    return payload
+def _issue_access_token(user: LocalAuthUser, tenant_id: uuid.UUID) -> str:
+    return create_access_token(
+        user_id=user.id,
+        email=user.email,
+        tenant_id=tenant_id,
+        token_version=_token_version(user),
+    )
 
 
 def _as_uuid(value) -> uuid.UUID | None:
@@ -154,12 +129,13 @@ async def register(data: dict, request: Request):
             role="self_owner",
             is_active=1,
             tenant_id=tenant_id,
+            token_version=0,
         )
         session.add(user)
         await session.commit()
         await session.refresh(user)
 
-    token = _create_access_token(user.id, email, _as_uuid(user.tenant_id))
+    token = _issue_access_token(user, _as_uuid(user.tenant_id))
     return {
         "token": token,
         "user": _user_out(user),
@@ -182,17 +158,21 @@ async def login(data: dict):
         if user is None or not _verify_password(password, user.password_hash):
             raise HTTPException(status_code=401, detail="Invalid credentials")
 
+        if not int(getattr(user, "is_active", 0) or 0):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+
         tenant_id = _as_uuid(user.tenant_id)
         if tenant_id is None:
-            tenant_id = await _create_tenant_for_account(session, user.name, user.email)
-            user.tenant_id = tenant_id
-            await session.commit()
-            await session.refresh(user)
-            tenant_id = _as_uuid(user.tenant_id)
+            # Legacy accounts without a company must be linked by an admin flow.
+            # Login must not create tenants or write to the database.
+            raise HTTPException(
+                status_code=403,
+                detail="Account is not linked to a company",
+            )
 
         methods = _mfa_methods(user)
         if methods:
-            mfa_token = _create_mfa_token(user.id, user.email)
+            mfa_token = create_mfa_token(user_id=user.id, email=user.email)
             return {
                 "mfa_required": True,
                 "mfa_token": mfa_token,
@@ -202,8 +182,43 @@ async def login(data: dict):
                 "user_preview": {"email": user.email, "name": user.name},
             }
 
-    token = _create_access_token(user.id, user.email, tenant_id)
+    token = _issue_access_token(user, tenant_id)
     return {"token": token, "user": _user_out(user), "mfa_required": False}
+
+
+@router.post("/logout")
+async def logout(current_user: CurrentUser = Depends(get_current_user)):
+    """Invalidate all access tokens for this user by bumping token_version."""
+    async with SharedSessionLocal() as session:
+        result = await session.execute(
+            select(LocalAuthUser).where(LocalAuthUser.id == current_user.id)
+        )
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        user.token_version = _token_version(user) + 1
+        await session.commit()
+    return {"ok": True, "revoked": True}
+
+
+@router.post("/refresh")
+async def refresh(current_user: CurrentUser = Depends(get_current_user)):
+    """Issue a new access token without changing token_version (same session)."""
+    async with SharedSessionLocal() as session:
+        result = await session.execute(
+            select(LocalAuthUser).where(LocalAuthUser.id == current_user.id)
+        )
+        user = result.scalar_one_or_none()
+        if user is None or not int(getattr(user, "is_active", 0) or 0):
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        tenant_id = _as_uuid(user.tenant_id)
+        if tenant_id is None:
+            raise HTTPException(status_code=401, detail="Not authenticated")
+    return {
+        "token": _issue_access_token(user, tenant_id),
+        "user": _user_out(user),
+        "mfa_required": False,
+    }
 
 
 @router.post("/mfa/verify")
@@ -215,7 +230,7 @@ async def mfa_verify(data: dict):
     if not mfa_token or not code:
         raise HTTPException(status_code=422, detail="mfa_token and code required")
 
-    payload = _decode_mfa_token(mfa_token)
+    payload = decode_mfa_token(mfa_token)
     user_id = int(payload["user_id"])
 
     async with SharedSessionLocal() as session:
@@ -223,6 +238,8 @@ async def mfa_verify(data: dict):
         user = result.scalar_one_or_none()
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
+        if not int(getattr(user, "is_active", 0) or 0):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
 
         ok = False
         if method == "totp":
@@ -243,7 +260,7 @@ async def mfa_verify(data: dict):
         if tenant_id is None:
             raise HTTPException(status_code=400, detail="Account missing tenant")
 
-    token = _create_access_token(user.id, user.email, tenant_id)
+    token = _issue_access_token(user, tenant_id)
     return {"token": token, "user": _user_out(user), "mfa_required": False}
 
 
@@ -255,7 +272,7 @@ async def mfa_sms_send(data: dict):
     phone = None
 
     if mfa_token:
-        payload = _decode_mfa_token(mfa_token)
+        payload = decode_mfa_token(mfa_token)
         user_id = int(payload["user_id"])
     else:
         raise HTTPException(
@@ -663,9 +680,11 @@ async def passkey_login_complete(data: dict):
         row.sign_count = new_count
         row.last_used_at = dt.utcnow()
         await session.commit()
+        if not int(getattr(user, "is_active", 0) or 0):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
         tenant_id = _as_uuid(user.tenant_id)
         if tenant_id is None:
             raise HTTPException(status_code=400, detail="Account missing tenant")
 
-    token = _create_access_token(user.id, user.email, tenant_id)
+    token = _issue_access_token(user, tenant_id)
     return {"token": token, "user": _user_out(user), "auth_method": "passkey"}
