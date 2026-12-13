@@ -32,12 +32,10 @@ from app.services.redsys import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-GOCARDLESS_WEBHOOK_SECRET = os.getenv("GOCARDLESS_WEBHOOK_SECRET", "").strip()
-REDSYS_SECRET_KEY = os.getenv("REDSYS_SECRET_KEY", "").strip()  # clave comercio (base64)
-DEFAULT_TENANT_ID = os.getenv(
-    "DEFAULT_TENANT_ID",
-    "22222222-2222-2222-2222-222222222222",
-)
+
+def _secret(name: str) -> str:
+    """Read at request time so a missing secret fails closed."""
+    return os.getenv(name, "").strip()
 
 
 def _signatures_match(body: bytes, signature_header: str | None, secret: str) -> bool:
@@ -61,7 +59,8 @@ async def gocardless_webhook_info() -> dict[str, Any]:
         "service": "clearflow",
         "endpoint": "/api/v1/webhooks/gocardless",
         "method": "POST",
-        "signature_required": bool(GOCARDLESS_WEBHOOK_SECRET),
+        "signature_required": True,
+        "secret_configured": bool(_secret("GOCARDLESS_WEBHOOK_SECRET")),
         "provider": "gocardless",
     }
 
@@ -79,18 +78,18 @@ async def gocardless_webhook(
     Then set GOCARDLESS_WEBHOOK_SECRET to the endpoint secret GoCardless shows you.
     """
     body = await request.body()
-
-    if GOCARDLESS_WEBHOOK_SECRET:
-        if not _signatures_match(body, webhook_signature, GOCARDLESS_WEBHOOK_SECRET):
-            logger.warning("gocardless_webhook_invalid_signature")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid GoCardless webhook signature",
-            )
-    else:
-        logger.warning(
-            "gocardless_webhook_secret_missing — accepting without verification; "
-            "set GOCARDLESS_WEBHOOK_SECRET after creating the endpoint in GoCardless"
+    secret = _secret("GOCARDLESS_WEBHOOK_SECRET")
+    if not secret:
+        logger.warning("gocardless_webhook_secret_missing")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="GoCardless webhook secret is not configured",
+        )
+    if not _signatures_match(body, webhook_signature, secret):
+        logger.warning("gocardless_webhook_invalid_signature")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid GoCardless webhook signature",
         )
 
     try:
@@ -135,11 +134,12 @@ async def redsys_webhook_info() -> dict[str, Any]:
         "service": "clearflow",
         "endpoint": "/api/v1/webhooks/redsys",
         "method": "POST",
-        "signature_required": bool(REDSYS_SECRET_KEY),
+        "signature_required": True,
+        "secret_configured": bool(_secret("REDSYS_SECRET_KEY")),
         "provider": "redsys",
         "notes": (
             "Configure this URL as 'URL de notificación online' in the Redsys / bank TPV admin. "
-            "Set REDSYS_SECRET_KEY to the merchant secret key (clave de comercio, base64)."
+            "REDSYS_SECRET_KEY is required. Unsigned notifications are rejected."
         ),
     }
 
@@ -159,6 +159,43 @@ def _extract_redsys_fields(form: dict[str, Any]) -> tuple[str | None, str | None
         _one("Ds_Signature"),
         _one("Ds_SignatureVersion"),
     )
+
+
+async def _tenant_for_redsys_merchant(
+    db: AsyncSession,
+    merchant_code: str,
+) -> uuid.UUID | None:
+    """A link is verified only when exactly one Redsys connection stores this merchant code."""
+    from app.models.provider_connection import ProviderConnection
+
+    code = (merchant_code or "").strip()
+    if not code:
+        return None
+    rows = (
+        await db.execute(
+            select(ProviderConnection).where(ProviderConnection.provider_name == "redsys")
+        )
+    ).scalars().all()
+    found: set[uuid.UUID] = set()
+    for row in rows:
+        extra = row.extra_data or {}
+        if isinstance(extra, str):
+            try:
+                extra = json.loads(extra)
+            except json.JSONDecodeError:
+                continue
+        if not isinstance(extra, dict):
+            continue
+        stored = str(extra.get("merchant_code") or "").strip()
+        if stored != code or row.tenant_id is None:
+            continue
+        tenant_id = row.tenant_id
+        if not isinstance(tenant_id, uuid.UUID):
+            tenant_id = uuid.UUID(str(tenant_id))
+        found.add(tenant_id)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
 
 
 @router.post("/webhooks/redsys")
@@ -205,114 +242,113 @@ async def redsys_webhook(
         logger.warning("redsys_webhook_bad_parameters: %s", exc)
         raise HTTPException(status_code=400, detail="Invalid Ds_MerchantParameters") from exc
 
-    if REDSYS_SECRET_KEY:
-        if not signature_b64 or not verify_redsys_signature(
-            merchant_params_b64, signature_b64, REDSYS_SECRET_KEY
-        ):
-            logger.warning(
-                "redsys_webhook_invalid_signature order=%s version=%s",
-                params.get("Ds_Order"),
-                sig_version,
-            )
-            raise HTTPException(status_code=401, detail="Invalid Redsys signature")
-    else:
-        logger.warning(
-            "redsys_secret_missing — accepting without verification; "
-            "set REDSYS_SECRET_KEY (clave de comercio) ASAP"
+    secret = _secret("REDSYS_SECRET_KEY")
+    if not secret:
+        logger.warning("redsys_webhook_secret_missing")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Redsys webhook secret is not configured",
         )
+    if not signature_b64 or not verify_redsys_signature(
+        merchant_params_b64, signature_b64, secret
+    ):
+        logger.warning(
+            "redsys_webhook_invalid_signature order=%s version=%s",
+            params.get("Ds_Order"),
+            sig_version,
+        )
+        raise HTTPException(status_code=401, detail="Invalid Redsys signature")
 
     summary = summarize_operation(params)
     logger.info(
-        "redsys_notification order=%s amount=%s authorized=%s response=%s",
+        "redsys_notification order=%s authorized=%s response=%s",
         summary.get("order"),
-        summary.get("amount"),
         summary.get("authorized"),
         summary.get("response"),
     )
 
-    # Persist authorized (and refunds/cancellations) for reconciliation
-    reference = str(summary.get("order") or params.get("Ds_Order") or "")
-    if reference:
-        try:
-            tenant_id = uuid.UUID(DEFAULT_TENANT_ID)
-        except ValueError:
-            tenant_id = None
+    reference = str(summary.get("order") or params.get("Ds_Order") or "").strip()
+    merchant_code = str(summary.get("merchant_code") or params.get("Ds_MerchantCode") or "").strip()
+    tenant_id = await _tenant_for_redsys_merchant(db, merchant_code)
+    if tenant_id is None or not reference:
+        logger.warning("redsys_webhook_unlinked merchant_present=%s", bool(merchant_code))
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="No verified company link for this Redsys merchant",
+        )
 
-        if tenant_id is not None:
-            existing = await db.execute(
-                select(ProviderTransaction).where(
-                    ProviderTransaction.tenant_id == tenant_id,
-                    ProviderTransaction.provider_name == "redsys",
-                    ProviderTransaction.reference == reference,
-                )
-            )
-            if existing.scalar_one_or_none() is None:
-                from app.services.ingest_utils import fingerprint, classify_kind
+    existing = await db.execute(
+        select(ProviderTransaction.id).where(
+            ProviderTransaction.tenant_id == tenant_id,
+            ProviderTransaction.provider_name == "redsys",
+            ProviderTransaction.reference == reference,
+        )
+    )
+    if existing.scalar_one_or_none() is not None:
+        return PlainTextResponse("OK", status_code=200)
 
-                amount = float(summary.get("amount") or 0)
-                tx_date = datetime.utcnow()
-                # Non-authorized responses kept for audit with matched=0; amount may still help
-                concept = (
-                    f"Redsys OK {reference}"
-                    if summary.get("authorized")
-                    else f"Redsys Resp {summary.get('response')} {reference}"
-                )
-                fp = fingerprint(
-                    tenant_id,
-                    channel="webhook_redsys",
-                    reference=reference,
-                    amount=amount,
-                    tx_date=tx_date,
-                    concept=concept,
-                    provider_name="redsys",
-                )
-                dup = await db.execute(
-                    select(ProviderTransaction.id).where(
-                        ProviderTransaction.tenant_id == tenant_id,
-                        ProviderTransaction.ingest_fingerprint == fp,
-                    )
-                )
-                if dup.scalar_one_or_none() is not None:
-                    return PlainTextResponse("OK", status_code=200)
+    from app.services.ingest_utils import classify_kind, fingerprint
 
-                from app.services.contractual_audit import apply_contract_recalc, load_provider_terms
+    amount = float(summary.get("amount") or 0)
+    tx_date = datetime.utcnow()
+    concept = (
+        f"Redsys OK {reference}"
+        if summary.get("authorized")
+        else f"Redsys Resp {summary.get('response')} {reference}"
+    )
+    fp = fingerprint(
+        tenant_id,
+        channel="webhook_redsys",
+        reference=reference,
+        amount=amount,
+        tx_date=tx_date,
+        concept=concept,
+        provider_name="redsys",
+    )
+    dup = await db.execute(
+        select(ProviderTransaction.id).where(
+            ProviderTransaction.tenant_id == tenant_id,
+            ProviderTransaction.ingest_fingerprint == fp,
+        )
+    )
+    if dup.scalar_one_or_none() is not None:
+        return PlainTextResponse("OK", status_code=200)
 
-                terms = await load_provider_terms(db, tenant_id, "redsys")
-                audit = apply_contract_recalc(
-                    amount=amount,
-                    gross_amount=amount,
-                    fee_amount=None,
-                    net_amount=None,
-                    terms=terms,
-                    sale_date=tx_date,
-                )
+    from app.services.contractual_audit import apply_contract_recalc, load_provider_terms
 
-                tx = ProviderTransaction(
-                    tenant_id=tenant_id,
-                    provider_name="redsys",
-                    amount=amount,
-                    transaction_date=tx_date,
-                    concept=concept,
-                    reference=reference,
-                    matched=0,
-                    match_status="pending",
-                    raw_data=json.dumps({"params": params, "summary": summary}),
-                    ingest_fingerprint=fp,
-                    tx_kind=classify_kind(
-                        channel="webhook_redsys",
-                        concept=concept,
-                        filename="redsys_webhook",
-                    ),
-                    gross_amount=amount,
-                    gateway_reported_net=audit["gateway_reported_net"],
-                    contract_gross_basis=audit["contract_gross_basis"],
-                    contract_expected_fee=audit["contract_expected_fee"],
-                    contract_expected_net=audit["contract_expected_net"],
-                    contract_audit_status=audit["contract_audit_status"],
-                    contract_audit_json=audit["contract_audit_json"],
-                )
-                db.add(tx)
-                await db.commit()
-
-    # Redsys expects a simple OK body on success
+    terms = await load_provider_terms(db, tenant_id, "redsys")
+    audit = apply_contract_recalc(
+        amount=amount,
+        gross_amount=amount,
+        fee_amount=None,
+        net_amount=None,
+        terms=terms,
+        sale_date=tx_date,
+    )
+    tx = ProviderTransaction(
+        tenant_id=tenant_id,
+        provider_name="redsys",
+        amount=amount,
+        transaction_date=tx_date,
+        concept=concept,
+        reference=reference,
+        matched=0,
+        match_status="pending",
+        raw_data=json.dumps({"params": params, "summary": summary}),
+        ingest_fingerprint=fp,
+        tx_kind=classify_kind(
+            channel="webhook_redsys",
+            concept=concept,
+            filename="redsys_webhook",
+        ),
+        gross_amount=amount,
+        gateway_reported_net=audit["gateway_reported_net"],
+        contract_gross_basis=audit["contract_gross_basis"],
+        contract_expected_fee=audit["contract_expected_fee"],
+        contract_expected_net=audit["contract_expected_net"],
+        contract_audit_status=audit["contract_audit_status"],
+        contract_audit_json=audit["contract_audit_json"],
+    )
+    db.add(tx)
+    await db.commit()
     return PlainTextResponse("OK", status_code=200)

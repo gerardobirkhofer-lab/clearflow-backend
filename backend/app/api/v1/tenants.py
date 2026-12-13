@@ -67,8 +67,10 @@ async def list_tenants(
     db: AsyncSession = Depends(get_shared_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    """List all tenants (admin only, meta-DB)."""
-    result = await db.execute(select(Tenant).order_by(Tenant.created_at.desc()))
+    """List only the company tied to the authenticated user."""
+    result = await db.execute(
+        select(Tenant).where(Tenant.id == current_user.tenant_id)
+    )
     tenants = result.scalars().all()
     return TenantListResponse(items=tenants)
 
@@ -249,6 +251,11 @@ async def update_tenant(
     current_user: CurrentUser = Depends(require_role(["owner", "admin"])),
 ):
     """Update tenant name, timezone, etc."""
+    if tenant_id != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No puedes acceder a datos de otro negocio",
+        )
     tenant = await db.get(Tenant, tenant_id)
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
